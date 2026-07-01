@@ -176,6 +176,10 @@ function connectSocket() {
     appendMessage({ type: 'system', text: message, timestamp });
   });
 
+  socket.on('chat:error', ({ message, timestamp }) => {
+    appendMessage({ type: 'system', text: message, timestamp: timestamp || Date.now() });
+  });
+
   socket.on('chat:message', (payload) => {
     appendMessage({
       ...payload,
@@ -250,6 +254,6 @@ fetch('/api/network')
     }
 
     const links = addresses.map((address) => `http://${address}:${port}`).join(' · ');
-    accessHint.innerHTML = `같은 Wi-Fi 접속: <strong>${links}</strong>`;
+    accessHint.textContent = `같은 Wi-Fi 접속: ${links}`;
   })
   .catch(() => {});

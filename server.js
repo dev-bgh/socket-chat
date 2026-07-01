@@ -1,30 +1,227 @@
-// HTTP 서버·정적 파일·실시간 통신 라이브러리
 const express = require('express');
+const rateLimit = require('express-rate-limit');
+const helmet = require('helmet');
 const http = require('http');
 const os = require('os');
 const path = require('path');
 const { Server } = require('socket.io');
 
-// Express: 웹 페이지·API 요청 처리
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const PORT = process.env.PORT || 3000;
+const ALLOWED_ORIGINS = parseAllowedOrigins();
+
 const app = express();
-// Node HTTP 서버: Express와 Socket.io가 함께 사용하는 기반
 const server = http.createServer(app);
-// Socket.io: 브라우저와 실시간 양방향 통신 (채팅·입장·타이핑)
+
 const io = new Server(server, {
-  cors: { origin: '*' }, // 다른 기기·포트에서도 소켓 연결 허용
+  cors: {
+    origin: getSocketCorsOrigin(),
+    methods: ['GET', 'POST'],
+  },
 });
 
-const PORT = process.env.PORT || 3000;
-// roomId → { users: Map<socketId, { id, username, joinedAt }> }
 const rooms = new Map();
 
-// public 폴더(HTML, CSS, JS)를 정적 파일로 제공
-app.use(express.static(path.join(__dirname, 'public')));
+const MAX_CONNECTIONS = 200;
+const MAX_CONNECTIONS_PER_IP = 15;
+const MAX_ROOMS = 500;
+const MAX_USERS_PER_ROOM = 50;
 
-// 브라우저 favicon 요청 시 404 로그 방지
+const ROOM_ID_PATTERN = /^[a-zA-Z0-9가-힣_\-\s]{1,30}$/;
+
+const RATE_LIMITS = {
+  connection: { windowMs: 60_000, max: 30 },
+  'chat:message': { windowMs: 5_000, max: 3 },
+  'chat:typing': { windowMs: 10_000, max: 40 },
+  'room:join': { windowMs: 60_000, max: 10 },
+};
+
+const rateLimitBuckets = new Map();
+const rateLimitWarnedAt = new Map();
+const spamStrikeCount = new Map();
+const ipConnectionCount = new Map();
+
+let connectionCount = 0;
+let isShuttingDown = false;
+
+function parseAllowedOrigins() {
+  const raw = process.env.ALLOWED_ORIGINS;
+  if (!raw) return null;
+  return raw.split(',').map((value) => value.trim()).filter(Boolean);
+}
+
+function getSocketCorsOrigin() {
+  if (ALLOWED_ORIGINS) return ALLOWED_ORIGINS;
+  if (IS_PRODUCTION) return false;
+  return '*';
+}
+
+function isOriginAllowed(origin) {
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS) return ALLOWED_ORIGINS.includes(origin);
+  return !IS_PRODUCTION;
+}
+
+function getClientIp(socket) {
+  const forwarded = socket.handshake.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.length > 0) {
+    return forwarded.split(',')[0].trim();
+  }
+  return socket.handshake.address || 'unknown';
+}
+
+function getRequestIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.length > 0) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function isRateLimited(key, event) {
+  const config = RATE_LIMITS[event];
+  if (!config) return false;
+
+  const bucketKey = `${key}:${event}`;
+  const now = Date.now();
+  let bucket = rateLimitBuckets.get(bucketKey);
+
+  if (!bucket || now >= bucket.resetAt) {
+    bucket = { count: 0, resetAt: now + config.windowMs };
+    rateLimitBuckets.set(bucketKey, bucket);
+  }
+
+  bucket.count += 1;
+  return bucket.count > config.max;
+}
+
+function isEventRateLimited(socket, event) {
+  const ip = getClientIp(socket);
+  return isRateLimited(socket.id, event) || isRateLimited(ip, event);
+}
+
+function isMessageRateLimited(socket) {
+  return isEventRateLimited(socket, 'chat:message');
+}
+
+function isJoinRateLimited(socket) {
+  return isEventRateLimited(socket, 'room:join');
+}
+
+function clearRateLimitsForKey(key) {
+  for (const bucketKey of rateLimitBuckets.keys()) {
+    if (bucketKey.startsWith(`${key}:`)) {
+      rateLimitBuckets.delete(bucketKey);
+    }
+  }
+}
+
+function clearRateLimits(socket) {
+  clearRateLimitsForKey(socket.id);
+  clearRateLimitsForKey(getClientIp(socket));
+  rateLimitWarnedAt.delete(socket.id);
+  spamStrikeCount.delete(socket.id);
+}
+
+function incrementIpConnections(ip) {
+  ipConnectionCount.set(ip, (ipConnectionCount.get(ip) || 0) + 1);
+}
+
+function decrementIpConnections(ip) {
+  const next = (ipConnectionCount.get(ip) || 1) - 1;
+  if (next <= 0) {
+    ipConnectionCount.delete(ip);
+    return;
+  }
+  ipConnectionCount.set(ip, next);
+}
+
+function emitRateLimitWarning(socket, event) {
+  const now = Date.now();
+  const lastWarned = rateLimitWarnedAt.get(socket.id) || 0;
+  if (now - lastWarned < 3_000) return;
+
+  rateLimitWarnedAt.set(socket.id, now);
+  socket.emit('chat:error', {
+    message: '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.',
+    event,
+    timestamp: now,
+  });
+}
+
+function emitChatError(socket, message) {
+  socket.emit('chat:error', { message, timestamp: Date.now() });
+}
+
+function registerSpamStrike(socket) {
+  const strikes = (spamStrikeCount.get(socket.id) || 0) + 1;
+  spamStrikeCount.set(socket.id, strikes);
+
+  if (strikes >= 5) {
+    emitChatError(socket, '반복적인 스팸으로 연결이 종료됩니다.');
+    socket.disconnect(true);
+  }
+}
+
+function sanitizeRoomId(value) {
+  const trimmed = String(value || 'general').trim().slice(0, 30);
+  if (!trimmed || !ROOM_ID_PATTERN.test(trimmed)) return null;
+  return trimmed.replace(/\s+/g, ' ');
+}
+
+function sanitizeUsername(value) {
+  const trimmed = String(value || '익명')
+    .trim()
+    .slice(0, 20)
+    .replace(/[<>"'&]/g, '')
+    .replace(/[\x00-\x1f\x7f]/g, '');
+
+  return trimmed || '익명';
+}
+
+function sanitizeMessage(value) {
+  return String(value || '')
+    .trim()
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .slice(0, 500);
+}
+
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        connectSrc: ["'self'", 'ws:', 'wss:'],
+        imgSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+      },
+    },
+  })
+);
+
+app.use(
+  rateLimit({
+    windowMs: 60_000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => req.path.startsWith('/socket.io'),
+  })
+);
+
+app.get('/health', (_req, res) => {
+  res.json({
+    status: isShuttingDown ? 'shutting_down' : 'ok',
+    connections: connectionCount,
+    rooms: rooms.size,
+  });
+});
+
 app.get('/favicon.ico', (_req, res) => res.status(204).end());
 
-/** 같은 Wi-Fi/LAN 접속용 IPv4 주소 목록 (localhost 제외) */
 function getLocalAddresses() {
   const addresses = [];
 
@@ -40,36 +237,94 @@ function getLocalAddresses() {
   return addresses;
 }
 
-// 클라이언트 입장 화면에 LAN 접속 주소 표시용 API
-app.get('/api/network', (_req, res) => {
-  res.json({
-    port: PORT,
-    addresses: getLocalAddresses(),
+if (!IS_PRODUCTION) {
+  app.get('/api/network', (req, res) => {
+    res.json({
+      port: PORT,
+      addresses: getLocalAddresses(),
+      clientIp: getRequestIp(req),
+    });
   });
-});
+}
 
-/** 방에 속한 접속자 목록 반환 */
+app.use(express.static(path.join(__dirname, 'public')));
+
 function getRoomUsers(roomId) {
   const room = rooms.get(roomId);
   return room ? [...room.users.values()] : [];
 }
 
-/** 해당 방 전원에게 접속자 목록 갱신 이벤트 전송 */
 function broadcastRoomUsers(roomId) {
   io.to(roomId).emit('room:users', getRoomUsers(roomId));
 }
 
-// 클라이언트가 Socket.io에 연결될 때마다 실행
+io.use((socket, next) => {
+  if (isShuttingDown) {
+    return next(new Error('Server is shutting down'));
+  }
+
+  const origin = socket.handshake.headers.origin;
+  if (!isOriginAllowed(origin)) {
+    return next(new Error('Forbidden origin'));
+  }
+
+  const ip = getClientIp(socket);
+  if (isRateLimited(ip, 'connection')) {
+    return next(new Error('Too many connection attempts'));
+  }
+
+  if ((ipConnectionCount.get(ip) || 0) >= MAX_CONNECTIONS_PER_IP) {
+    return next(new Error('Too many connections from this IP'));
+  }
+
+  next();
+});
+
 io.on('connection', (socket) => {
-  let currentRoom = null; // 이 소켓이 현재 들어가 있는 방 ID
-  let username = null; // 이 소켓의 닉네임
+  const ip = getClientIp(socket);
 
-  // 클라이언트: room:join → 방 입장·닉네임 등록
+  if (connectionCount >= MAX_CONNECTIONS) {
+    emitChatError(socket, '서버 접속 한도에 도달했습니다.');
+    socket.disconnect(true);
+    return;
+  }
+
+  connectionCount += 1;
+  incrementIpConnections(ip);
+
+  let currentRoom = null;
+  let username = null;
+
   socket.on('room:join', ({ roomId, name }) => {
-    const trimmedRoom = String(roomId || 'general').trim().slice(0, 30) || 'general';
-    const trimmedName = String(name || '익명').trim().slice(0, 20) || '익명';
+    if (isJoinRateLimited(socket)) {
+      emitRateLimitWarning(socket, 'room:join');
+      return;
+    }
 
-    // 이미 다른 방에 있었다면 이전 방에서 퇴장 처리
+    const trimmedRoom = sanitizeRoomId(roomId);
+    if (!trimmedRoom) {
+      emitChatError(socket, '사용할 수 없는 채팅방 이름입니다.');
+      return;
+    }
+
+    const trimmedName = sanitizeUsername(name);
+
+    const isNewRoom = !rooms.has(trimmedRoom);
+    if (isNewRoom && rooms.size >= MAX_ROOMS) {
+      emitChatError(socket, '채팅방 생성 한도에 도달했습니다.');
+      return;
+    }
+
+    const targetRoom = rooms.get(trimmedRoom);
+    if (
+      targetRoom &&
+      targetRoom.users.size >= MAX_USERS_PER_ROOM &&
+      !targetRoom.users.has(socket.id)
+    ) {
+      emitChatError(socket, '이 방은 인원이 가득 찼습니다.');
+      return;
+    }
+
     if (currentRoom) {
       socket.leave(currentRoom);
       const prevRoom = rooms.get(currentRoom);
@@ -86,7 +341,6 @@ io.on('connection', (socket) => {
     currentRoom = trimmedRoom;
     username = trimmedName;
 
-    // 방이 없으면 새로 만들고, 접속자 목록에 추가
     if (!rooms.has(currentRoom)) {
       rooms.set(currentRoom, { users: new Map() });
     }
@@ -97,17 +351,14 @@ io.on('connection', (socket) => {
       joinedAt: Date.now(),
     });
 
-    // Socket.io 방(room)에 소켓 가입 → io.to(roomId)로 브로드캐스트 가능
     socket.join(currentRoom);
 
-    // 입장한 본인에게 방 정보·접속자 목록 전달
     socket.emit('room:joined', {
       roomId: currentRoom,
       username,
       users: getRoomUsers(currentRoom),
     });
 
-    // 같은 방 다른 사람에게 입장 시스템 메시지
     socket.to(currentRoom).emit('chat:system', {
       message: `${username}님이 입장했습니다.`,
       timestamp: Date.now(),
@@ -116,25 +367,32 @@ io.on('connection', (socket) => {
     broadcastRoomUsers(currentRoom);
   });
 
-  // 클라이언트: chat:message → 채팅 메시지를 방 전원에게 전달
   socket.on('chat:message', ({ text }) => {
     if (!currentRoom || !username) return;
 
-    const message = String(text || '').trim();
+    if (isMessageRateLimited(socket)) {
+      registerSpamStrike(socket);
+      emitRateLimitWarning(socket, 'chat:message');
+      return;
+    }
+
+    spamStrikeCount.set(socket.id, 0);
+
+    const message = sanitizeMessage(text);
     if (!message) return;
 
     io.to(currentRoom).emit('chat:message', {
       id: `${socket.id}-${Date.now()}`,
       username,
-      text: message.slice(0, 500),
+      text: message,
       timestamp: Date.now(),
       self: false,
     });
   });
 
-  // 클라이언트: chat:typing → "입력 중" 상태를 다른 사람에게만 전달
   socket.on('chat:typing', ({ isTyping }) => {
     if (!currentRoom || !username) return;
+    if (isEventRateLimited(socket, 'chat:typing')) return;
 
     socket.to(currentRoom).emit('chat:typing', {
       username,
@@ -142,8 +400,11 @@ io.on('connection', (socket) => {
     });
   });
 
-  // 브라우저 종료·네트워크 끊김 등 연결 해제 시
   socket.on('disconnect', () => {
+    connectionCount = Math.max(0, connectionCount - 1);
+    decrementIpConnections(ip);
+    clearRateLimits(socket);
+
     if (!currentRoom) return;
 
     const room = rooms.get(currentRoom);
@@ -156,7 +417,6 @@ io.on('connection', (socket) => {
       timestamp: Date.now(),
     });
 
-    // 빈 방은 메모리에서 제거
     if (room.users.size === 0) {
       rooms.delete(currentRoom);
     } else {
@@ -165,17 +425,43 @@ io.on('connection', (socket) => {
   });
 });
 
-// 0.0.0.0: 같은 LAN의 다른 기기에서도 접속 가능
+function shutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+
+  console.log(`${signal} 수신 — 연결 종료 중...`);
+
+  io.close(() => {
+    server.close(() => {
+      console.log('서버 종료 완료');
+      process.exit(0);
+    });
+  });
+
+  setTimeout(() => {
+    console.error('강제 종료');
+    process.exit(1);
+  }, 10_000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`채팅 서버 실행: http://localhost:${PORT}`);
+  console.log(`환경: ${IS_PRODUCTION ? 'production' : 'development'}`);
 
-  const addresses = getLocalAddresses();
-  if (addresses.length > 0) {
-    console.log('같은 Wi-Fi / LAN에서 접속:');
-    addresses.forEach((address) => {
-      console.log(`  http://${address}:${PORT}`);
-    });
-  } else {
-    console.log('같은 네트워크: 이 PC의 IP 주소:3000 으로 접속');
+  if (IS_PRODUCTION && !ALLOWED_ORIGINS) {
+    console.warn('경고: production에서 ALLOWED_ORIGINS가 설정되지 않았습니다.');
+  }
+
+  if (!IS_PRODUCTION) {
+    const addresses = getLocalAddresses();
+    if (addresses.length > 0) {
+      console.log('같은 Wi-Fi / LAN에서 접속:');
+      addresses.forEach((address) => {
+        console.log(`  http://${address}:${PORT}`);
+      });
+    }
   }
 });
