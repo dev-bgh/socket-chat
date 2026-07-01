@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Socket.io 채팅방</title>
+    <link rel="stylesheet" href="/css/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <section id="join-screen" class="screen">
+        <div class="card join-card">
+          <h1>실시간 채팅</h1>
+          <p class="subtitle">Socket.io + Node.js</p>
+
+          <p class="hint" id="access-hint">같은 Wi-Fi에서는 서버 PC의 IP 주소로 접속하세요.</p>
+
+          <form id="join-form">
+            <label>
+              닉네임
+              <input
+                id="username-input"
+                type="text"
+                maxlength="20"
+                placeholder="닉네임을 입력하세요"
+                required
+              />
+            </label>
+
+            <label>
+              채팅방
+              <input
+                id="room-input"
+                type="text"
+                maxlength="30"
+                placeholder="general"
+                value="general"
+              />
+            </label>
+
+            <button type="submit">입장하기</button>
+          </form>
+        </div>
+      </section>
+
+      <section id="chat-screen" class="screen hidden">
+        <header class="chat-header">
+          <div>
+            <h2 id="room-title"># general</h2>
+            <p id="connection-status">연결 중...</p>
+          </div>
+          <button id="leave-btn" type="button">나가기</button>
+        </header>
+
+        <div class="chat-layout">
+          <aside class="sidebar">
+            <h3>접속자 (<span id="user-count">0</span>)</h3>
+            <ul id="user-list"></ul>
+          </aside>
+
+          <main class="chat-main">
+            <div id="messages" class="messages"></div>
+            <div id="typing-indicator" class="typing-indicator hidden"></div>
+
+            <form id="message-form" class="message-form">
+              <input
+                id="message-input"
+                type="text"
+                maxlength="500"
+                placeholder="메시지를 입력하세요..."
+                autocomplete="off"
+                disabled
+              />
+              <button type="submit" disabled>전송</button>
+            </form>
+          </main>
+        </div>
+      </section>
+    </div>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="/js/app.js"></script>
+  </body>
+</html>
